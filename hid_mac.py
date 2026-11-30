@@ -215,6 +215,9 @@ class HidListener:
             # 再「逐裝置」開啟並註冊 callback（實測這條才收得到報告）。
             self._ble_seized = bool(self.seize)
             iokit.IOHIDManagerSetDeviceMatching(self._mgr, None)
+            # 一定要掛上 run loop：否則 manager 手上的裝置清單只是建立當下的快照，
+            # 之後才連上的遙控器（或睡著再醒來變成新裝置物件）CopyDevices 永遠看不到，按鍵就接不上。
+            iokit.IOHIDManagerScheduleWithRunLoop(self._mgr, cf.CFRunLoopGetCurrent(), kCFRunLoopDefaultMode)
             self._ble_scan_and_open()
         else:
             match = cf.CFDictionaryCreateMutable(None, 0, ctypes.byref(kCFTypeDictionaryKeyCallBacks),
