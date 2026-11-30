@@ -52,6 +52,24 @@ async def find_paired_address_windows(name: str) -> str | None:
     return None
 
 
+# 整個 event loop 只用一個 CoreBluetooth 管理物件。
+# 以前每次查詢都新建一個（遙控器睡著時每 10 秒重試一次），那些物件不會被系統回收，
+# 常駐幾天後記憶體會長到數十 GB。
+_MGR_CACHE = None          # (event loop, CentralManagerDelegate)
+_SVC_UUIDS = None
+
+
+def _shared_manager(cls):
+    global _MGR_CACHE
+    loop = asyncio.get_running_loop()
+    if _MGR_CACHE is not None and _MGR_CACHE[0] is loop:
+        mgr = _MGR_CACHE[1]
+        return mgr if mgr.central_manager.state() == 5 else None     # 5 = CBManagerStatePoweredOn
+    mgr = cls.alloc().init()               # 藍牙關閉 / 未授權時會丟 BleakError，交給呼叫端
+    _MGR_CACHE = (loop, mgr)
+    return mgr
+
+
 async def find_system_connected(name: str, on_log=print):
     """找出已經被 macOS 連上 (在系統藍牙設定裡顯示「已連線」) 的裝置。
 
@@ -73,18 +91,19 @@ async def find_system_connected(name: str, on_log=print):
 
     from Foundation import NSUUID
 
-    mgr = CentralManagerDelegate.alloc().init()
+    mgr = _shared_manager(CentralManagerDelegate)
+    if mgr is None:
+        return None                       # 藍牙沒開 / 還沒就緒；下次再查，不新建物件
     # 1) 用指定的裝置 ID 直接取用 (CoreBluetooth identifier)
     if KNOWN_ADDRESS:
         ids = [NSUUID.alloc().initWithUUIDString_(KNOWN_ADDRESS)]
         for p in mgr.central_manager.retrievePeripheralsWithIdentifiers_(ids) or []:
             return BLEDevice(str(p.identifier().UUIDString()), p.name() or name, (p, mgr))
     # 2) 查 macOS 目前已連線、且有常見服務的裝置
-    uuids = [CBUUID.UUIDWithString_(u) for u in
-             ("1800", "1801", "180A", "180F", "1812", "1813")]
-    conn = mgr.central_manager.retrieveConnectedPeripheralsWithServices_(uuids) or []
-    on_log(f"系統已連線裝置: {[ (p.name() or '?') for p in conn] or '無'}")
-    for p in conn:
+    global _SVC_UUIDS
+    if _SVC_UUIDS is None:
+        _SVC_UUIDS = [CBUUID.UUIDWithString_(u) for u in ("1800", "1801", "180A", "180F", "1812", "1813")]
+    for p in mgr.central_manager.retrieveConnectedPeripheralsWithServices_(_SVC_UUIDS) or []:
         pname = p.name() or ""
         if name.lower() in pname.lower():
             return BLEDevice(str(p.identifier().UUIDString()), pname, (p, mgr))
@@ -127,7 +146,7 @@ async def find_device(name: str, timeout: float = 15.0):
 
 
 @asynccontextmanager
-async def open_client(name: str, tries: int = 6, on_log=print):
+async def open_client(name: str, tries: int = 6, on_log=print, scan: bool = True):
     """找到裝置後連線；連線逾時就重新掃描再試 (遙控器常在廣播後很快睡著)。"""
     for attempt in range(1, tries + 1):
         try:
@@ -137,8 +156,10 @@ async def open_client(name: str, tries: int = 6, on_log=print):
             dev = None
         if dev is not None:
             on_log(f"直接取用系統端的裝置物件: {dev.name} ({dev.address})")
-        else:
+        elif scan:
             dev = await find_device(name, timeout=10.0)
+        else:
+            await asyncio.sleep(2)        # 常駐驅動不做廣播掃描（已配對的遙控器醒來會自己連回系統）
         if dev is None:
             on_log(f"(第 {attempt}/{tries} 次) 沒找到裝置，請按遙控器任意鍵...")
             continue

@@ -216,7 +216,7 @@ class AtvvMic:
         secs = len(pcm) / 2 / self.dec.rate
         self.log(f"放開 ({why})：{self.frames} 幀, {secs:.1f} 秒 @ {self.dec.rate} Hz")
         self.on_release()
-        if pcm:
+        if pcm and self.on_utterance:      # 串流模式 (on_pcm) 可以不給 on_utterance
             self.on_utterance(pcm, self.dec.rate)
 
 

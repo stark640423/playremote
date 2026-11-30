@@ -63,10 +63,31 @@ def acquire_single_instance():
 LOG_FILE = DATA_DIR / "driver.log"
 
 
+def memory_mb() -> float:
+    """這個程序目前實際佔用的記憶體 (phys_footprint，與「活動監視器」的數字一致)。"""
+    import ctypes
+    import ctypes.util
+
+    class TaskVMInfo(ctypes.Structure):
+        _fields_ = [("pad", ctypes.c_uint64 * 18), ("phys_footprint", ctypes.c_uint64), ("pad2", ctypes.c_uint64 * 68)]
+    try:
+        libc = ctypes.CDLL(ctypes.util.find_library("c"))
+        info, count = TaskVMInfo(), ctypes.c_uint32(ctypes.sizeof(TaskVMInfo) // 4)
+        task = ctypes.c_uint32.in_dll(libc, "mach_task_self_").value
+        if libc.task_info(task, 22, ctypes.byref(info), ctypes.byref(count)) == 0:      # TASK_VM_INFO
+            return info.phys_footprint / 1048576
+    except Exception:  # noqa: BLE001
+        pass
+    import resource
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1048576
+
+
 def log(msg: str):
     line = f"{datetime.now():%H:%M:%S}  {msg}"
     print(line, flush=True)
     try:
+        if LOG_FILE.exists() and LOG_FILE.stat().st_size > 2_000_000:   # 超過 2MB 就輪替，只留一份舊的
+            LOG_FILE.replace(LOG_FILE.with_suffix(".log.1"))
         with open(LOG_FILE, "a", encoding="utf-8") as f:   # 寫檔方便除錯（打包版看不到 stdout）
             f.write(line + "\n")
     except Exception:  # noqa: BLE001
@@ -391,10 +412,29 @@ class Driver:
         on_utt = None if self._vmic else self._atvv_transcribe_sync
         on_pcm = self._atvv_feed if self._vmic else None
         name = self.cfg.get("remote", {}).get("name", "PlayRemote")
-        log("藍牙語音：背景連線 ATVV 中（遙控器要醒著並保持在系統藍牙連線）")
+        log("藍牙語音：待機中，遙控器連上系統藍牙後會自動接上語音")
+        waiting = False
+        last_err = ""
         while not self._stop:
+            # 遙控器睡著是常態：只做輕量查詢（不掃描、不新建藍牙物件、不洗 log），等它醒來連回系統
             try:
-                async with probe.open_client(name, on_log=lambda m: log(f"  atvv: {m}")) as client:
+                dev = await probe.find_system_connected(name, on_log=lambda m: None)
+                err = ""
+            except Exception as e:  # noqa: BLE001
+                dev, err = None, f"{type(e).__name__}: {e}"
+            if err and err != last_err:
+                log(f"藍牙語音：暫時無法使用（{err}），會持續等待")
+            last_err = err
+            if dev is None:
+                if not waiting and not err:
+                    log("藍牙語音：遙控器未連線（睡眠中），等它醒來")
+                waiting = True
+                await asyncio.sleep(3)
+                continue
+            waiting = False
+            try:
+                async with probe.open_client(name, tries=2, scan=False,
+                                             on_log=lambda m: log(f"  atvv: {m}")) as client:
                     mic = audio.AtvvMic(
                         client, on_utterance=on_utt, on_pcm=on_pcm,
                         on_press=self._atvv_press, on_release=self._atvv_release,
@@ -590,8 +630,12 @@ class Driver:
             self._atvv_thread = threading.Thread(target=self._atvv_thread_main, name="atvv", daemon=True)
             self._atvv_thread.start()
         last_n = -1
+        next_mem = time.monotonic() + 60
         while not self._stop:
             self.listener.pump(0.02)          # HID 回呼在這裡發生
+            if time.monotonic() >= next_mem:  # 定期記錄記憶體用量，常駐時有沒有長大一看就知道
+                next_mem = time.monotonic() + 1800
+                log(f"記憶體用量: {memory_mb():.0f} MB")
             n = len(self.listener.devices)
             if n != last_n:
                 if self.transport == "ble":

@@ -68,6 +68,8 @@ iokit.IOHIDManagerRegisterInputReportCallback.argtypes = [ctypes.c_void_p, ctype
 cf.CFSetGetCount.restype = ctypes.c_long
 cf.CFSetGetCount.argtypes = [ctypes.c_void_p]
 cf.CFSetGetValues.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+cf.CFRelease.argtypes = [ctypes.c_void_p]
+cf.CFRelease.restype = None
 
 iokit.IOHIDCheckAccess.restype = ctypes.c_int
 iokit.IOHIDCheckAccess.argtypes = [ctypes.c_int]
@@ -143,8 +145,15 @@ def _s16(raw: bytes, off: int) -> int:
     return v - 0x10000 if v >= 0x8000 else v
 
 
+_CFSTR_CACHE: dict = {}
+
+
 def _cfstr(s: str):
-    return cf.CFStringCreateWithCString(None, s.encode(), kCFStringEncodingUTF8)
+    """CFString 只建一次就重複用（每次新建又不釋放會洩漏；藍牙模式每秒都在查裝置屬性）。"""
+    ref = _CFSTR_CACHE.get(s)
+    if ref is None:
+        ref = _CFSTR_CACHE[s] = cf.CFStringCreateWithCString(None, s.encode(), kCFStringEncodingUTF8)
+    return ref
 
 
 def _cfnum(v: int):
@@ -188,7 +197,7 @@ class HidListener:
     def devices(self) -> list[dict]:
         if self.transport == "ble" and self._mgr:
             now = time.monotonic()
-            if now - self._last_ble_scan > 0.5:        # 節流：最多每 0.5 秒重新列舉一次
+            if now - self._last_ble_scan > 1.0:        # 節流：最多每秒重新列舉一次
                 self._last_ble_scan = now
                 self._ble_scan_and_open()              # 遙控器睡眠→喚醒後，重新開啟並更新狀態
         return list(self._devices.values())
@@ -229,10 +238,13 @@ class HidListener:
         n = cf.CFSetGetCount(dset) if dset else 0
         if not n:
             # 裝置都不在了（遙控器睡眠/斷線）：清掉舊的，下次喚醒重開
+            if dset:
+                cf.CFRelease(dset)
             self._devices.clear()
             return
         arr = (ctypes.c_void_p * n)()
         cf.CFSetGetValues(dset, arr)
+        cf.CFRelease(dset)        # Copy 出來的集合要自己釋放（裝置本身由 manager 持有，指標仍有效）
         present = set()
         for d in arr:
             if not d:
